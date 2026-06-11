@@ -1,0 +1,172 @@
+#!/usr/bin/env bash
+#
+# kp-run — KeePassXC-backed secret injection for .env files.
+#
+#   RUN MODE:     kp-run -- php artisan serve
+#       Resolves kp://<project>/<Entry>/<attr> references in ./.env against
+#       a key-file-only KeePassXC database and execs the command with the
+#       real values injected as environment variables.
+#
+#   IMPORT MODE:  kp-run import
+#       Scans ./.env for the block between "# keepass vars" and
+#       "# end keepass vars", imports each KEY=VALUE into the database as
+#       <project>/<Entryname>/<kebab-case-rest> (value in the Password
+#       field), where <project> is the basename of the current directory.
+#       Verifies each write by reading it back, and writes .env.kp with
+#       the values replaced by kp:// references. Never touches .env itself.
+#
+set -euo pipefail
+
+# ---- Configuration ----------------------------------------------------------
+SECRETS_DB="${KP_RUN_DB:-$HOME/Secure/EnvSecrets.kdbx}"
+KEY_FILE="${KP_RUN_KEYFILE:-$HOME/Secure/EnvSecrets.keyx}"
+ENV_FILE="${KP_RUN_ENV:-.env}"
+BEGIN_MARK="# keepass vars"
+END_MARK="# end keepass vars"
+REF_PREFIX="kp://"
+# ------------------------------------------------------------------------------
+
+die()  { printf 'kp-run: %s\n' "$1" >&2; exit 1; }
+note() { printf 'kp-run: %s\n' "$1" >&2; }
+
+preflight() {
+    [[ -f "$ENV_FILE" ]]   || die "env file not found: $ENV_FILE"
+    [[ -f "$SECRETS_DB" ]] || die "secrets database not found: $SECRETS_DB"
+    [[ -f "$KEY_FILE" ]]   || die "key file not found: $KEY_FILE"
+    command -v keepassxc-cli >/dev/null || die "keepassxc-cli not found in PATH"
+}
+
+# --- CLI wrappers (key-file-only database, no password) -----------------------
+kp_show()  { keepassxc-cli show  -q -s -a Password -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1"; }
+kp_mkdir() { keepassxc-cli mkdir -q -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1" 2>/dev/null || true; }
+kp_add()   { printf '%s\n' "$2" | keepassxc-cli add -q -p -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1"; }
+
+# --- Shared .env line parsing: sets KEY / VAL, returns 1 if not KEY=VALUE -----
+parse_line() {
+    local line="$1"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* ]] && return 1
+    line="${line#export }"
+    [[ "$line" == *=* ]] || return 1
+    KEY="${line%%=*}"
+    VAL="${line#*=}"
+    if [[ ( "$VAL" == \"*\" || "$VAL" == \'*\' ) && ${#VAL} -ge 2 ]]; then
+        VAL="${VAL:1:${#VAL}-2}"
+    fi
+    return 0
+}
+
+# --- Map MUX_SIGNING_KEY_ID -> Mux/signing-key-id -----------------------------
+map_key() {
+    local key="$1" first rest entry attr
+    [[ "$key" == *_* ]] || return 1          # single-word keys unsupported
+    first="${key%%_*}"
+    rest="${key#*_}"
+    entry="${first,,}"; entry="${entry^}"    # MUX -> Mux, AWS -> Aws
+    attr="${rest,,}";  attr="${attr//_/-}"   # SIGNING_KEY_ID -> signing-key-id
+    printf '%s/%s' "$entry" "$attr"
+}
+
+# ============================== IMPORT MODE ====================================
+do_import() {
+    preflight
+
+    # Project group = basename of the directory we're run from
+    local project
+    project="$(basename "$PWD")"
+    [[ "$project" != *"/"* && "$project" != *" "* ]] \
+        || die "project directory name '$project' contains '/' or spaces — unsupported in group paths"
+
+    local out="${ENV_FILE}.kp"
+    local in_block=0 imported=0 skipped=0
+    : > "$out"
+    kp_mkdir "$project"
+
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        case "$raw" in
+            "$BEGIN_MARK") in_block=1; printf '%s\n' "$raw" >> "$out"; continue ;;
+            "$END_MARK")   in_block=0; printf '%s\n' "$raw" >> "$out"; continue ;;
+        esac
+
+        if [[ $in_block -eq 0 ]] || ! parse_line "$raw"; then
+            printf '%s\n' "$raw" >> "$out"; continue
+        fi
+
+        # already a reference, or empty value? pass through untouched
+        if [[ -z "$VAL" || "$VAL" == "$REF_PREFIX"* ]]; then
+            printf '%s\n' "$raw" >> "$out"; skipped=$((skipped+1)); continue
+        fi
+
+        local mapped entry_path
+        mapped="$(map_key "$KEY")" || die "cannot map single-word key: $KEY (no underscore)"
+        entry_path="$project/$mapped"
+
+        # idempotency: if the entry already exists, verify it matches
+        local existing=""
+        existing="$(kp_show "$entry_path" 2>/dev/null)" || true
+        if [[ -n "$existing" ]]; then
+            [[ "$existing" == "$VAL" ]] \
+                || die "entry $entry_path already exists with a DIFFERENT value — resolve manually"
+            note "exists, verified: $entry_path"
+        else
+            kp_mkdir "$project/${mapped%%/*}"
+            kp_add "$entry_path" "$VAL" || die "failed to add $entry_path"
+            # read back and byte-compare — no silent corruption
+            local got
+            got="$(kp_show "$entry_path")" || die "failed to read back $entry_path"
+            [[ "$got" == "$VAL" ]] || die "verification mismatch for $KEY"
+            note "✓ imported: $KEY -> kp://$entry_path"
+        fi
+
+        printf '%s=%s%s\n' "$KEY" "$REF_PREFIX" "$entry_path" >> "$out"
+        imported=$((imported+1))
+    done < "$ENV_FILE"
+
+    cat >&2 <<EOF
+
+kp-run: done. processed=$imported passed-through=$skipped
+kp-run: new file written: $out  (your original $ENV_FILE was NOT modified)
+
+Next steps:
+  1. Compare the new file against the original:
+       diff $ENV_FILE $out
+  2. If you're happy, swap them (keeps a backup):
+       mv $ENV_FILE $ENV_FILE.orig && mv $out $ENV_FILE
+  3. Open the database in the KeePassXC GUI and confirm the entries
+     are present under the '$project' group.
+  4. Confirm your app gets served the real values from KeePassXC:
+       (artisan serve (and e.g. artisan tinker -> env('MY_API_SECRET')))
+  5. Once verified, securely delete the plaintext backup:
+       shred -u $ENV_FILE.orig
+EOF
+}
+
+# ================================ RUN MODE =====================================
+do_run() {
+    preflight
+    [[ $# -gt 0 ]] || die "no command given (usage: kp-run -- <command>)"
+    declare -a INJECT=()
+
+    while IFS= read -r raw || [[ -n "$raw" ]]; do
+        parse_line "$raw" || continue
+        if [[ "$VAL" == "$REF_PREFIX"* ]]; then
+            local secret
+            secret="$(kp_show "${VAL#$REF_PREFIX}")" || die "failed to resolve $KEY ($VAL)"
+            [[ -n "$secret" ]] || die "empty value resolved for $KEY ($VAL)"
+            INJECT+=( "$KEY=$secret" )
+        else
+            INJECT+=( "$KEY=$VAL" )
+        fi
+    done < "$ENV_FILE"
+
+    exec env "${INJECT[@]}" "$@"
+}
+
+# ================================ DISPATCH =====================================
+case "${1:-}" in
+    import) shift; do_import "$@" ;;
+    --)     shift; do_run "$@" ;;
+    "")     die "usage: kp-run import | kp-run -- <command> [args...]" ;;
+    *)      do_run "$@" ;;
+esac
