@@ -11,9 +11,10 @@
 #       Scans ./.env for the block between "# keepass vars" and
 #       "# end keepass vars", imports each KEY=VALUE into the database as
 #       <project>/<Entryname>/<kebab-case-rest> (value in the Password
-#       field), where <project> is the basename of the current directory.
-#       Verifies each write by reading it back, and writes .env.kp with
-#       the values replaced by kp:// references. Never touches .env itself.
+#       field, original KEY name stored in Notes), where <project> is the
+#       basename of the current directory. Verifies each write by reading
+#       it back, and writes .env.kp with the values replaced by kp://
+#       references. Never touches .env itself.
 #
 set -euo pipefail
 
@@ -24,7 +25,7 @@ ENV_FILE="${KP_RUN_ENV:-.env}"
 BEGIN_MARK="# keepass vars"
 END_MARK="# end keepass vars"
 REF_PREFIX="kp://"
-# ------------------------------------------------------------------------------
+# -----------------------------------------------------------------------------
 
 die()  { printf 'kp-run: %s\n' "$1" >&2; exit 1; }
 note() { printf 'kp-run: %s\n' "$1" >&2; }
@@ -36,12 +37,23 @@ preflight() {
     command -v keepassxc-cli >/dev/null || die "keepassxc-cli not found in PATH"
 }
 
-# --- CLI wrappers (key-file-only database, no password) -----------------------
-kp_show()  { keepassxc-cli show  -q -s -a Password -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1"; }
-kp_mkdir() { keepassxc-cli mkdir -q -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1" 2>/dev/null || true; }
-kp_add()   { printf '%s\n' "$2" | keepassxc-cli add -q -p -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1"; }
+# --- CLI wrappers ------------------------------------------------------------
+kp_show()  {
+    keepassxc-cli show -q -s -a Password \
+        -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1"
+}
+kp_mkdir() {
+    keepassxc-cli mkdir -q \
+        -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1" 2>/dev/null || true
+}
+kp_add() {
+    # $1 = entry path, $2 = secret value, $3 = notes string
+    printf '%s\n' "$2" | keepassxc-cli add -q -p \
+        --notes "$3" \
+        -k "$KEY_FILE" --no-password "$SECRETS_DB" "$1"
+}
 
-# --- Shared .env line parsing: sets KEY / VAL, returns 1 if not KEY=VALUE -----
+# --- Shared .env line parsing: sets KEY / VAL, returns 1 if not KEY=VALUE ----
 parse_line() {
     local line="$1"
     line="${line#"${line%%[![:space:]]*}"}"
@@ -57,26 +69,25 @@ parse_line() {
     return 0
 }
 
-# --- Map MUX_SIGNING_KEY_ID -> Mux/signing-key-id -----------------------------
+# --- Map MUX_SIGNING_KEY_ID -> Mux/signing-key-id ----------------------------
 map_key() {
     local key="$1" first rest entry attr
-    [[ "$key" == *_* ]] || return 1          # single-word keys unsupported
+    [[ "$key" == *_* ]] || return 1
     first="${key%%_*}"
     rest="${key#*_}"
-    entry="${first,,}"; entry="${entry^}"    # MUX -> Mux, AWS -> Aws
-    attr="${rest,,}";  attr="${attr//_/-}"   # SIGNING_KEY_ID -> signing-key-id
+    entry="${first,,}"; entry="${entry^}"   # MUX -> Mux, AWS -> Aws
+    attr="${rest,,}";  attr="${attr//_/-}"  # SIGNING_KEY_ID -> signing-key-id
     printf '%s/%s' "$entry" "$attr"
 }
 
-# ============================== IMPORT MODE ====================================
+# ============================= IMPORT MODE ====================================
 do_import() {
     preflight
 
-    # Project group = basename of the directory we're run from
     local project
     project="$(basename "$PWD")"
     [[ "$project" != *"/"* && "$project" != *" "* ]] \
-        || die "project directory name '$project' contains '/' or spaces — unsupported in group paths"
+        || die "project directory name '$project' contains '/' or spaces — unsupported"
 
     local out="${ENV_FILE}.kp"
     local in_block=0 imported=0 skipped=0
@@ -93,16 +104,15 @@ do_import() {
             printf '%s\n' "$raw" >> "$out"; continue
         fi
 
-        # already a reference, or empty value? pass through untouched
         if [[ -z "$VAL" || "$VAL" == "$REF_PREFIX"* ]]; then
             printf '%s\n' "$raw" >> "$out"; skipped=$((skipped+1)); continue
         fi
 
         local mapped entry_path
-        mapped="$(map_key "$KEY")" || die "cannot map single-word key: $KEY (no underscore)"
+        mapped="$(map_key "$KEY")" \
+            || die "cannot map single-word key: $KEY (no underscore)"
         entry_path="$project/$mapped"
 
-        # idempotency: if the entry already exists, verify it matches
         local existing=""
         existing="$(kp_show "$entry_path" 2>/dev/null)" || true
         if [[ -n "$existing" ]]; then
@@ -111,11 +121,13 @@ do_import() {
             note "exists, verified: $entry_path"
         else
             kp_mkdir "$project/${mapped%%/*}"
-            kp_add "$entry_path" "$VAL" || die "failed to add $entry_path"
-            # read back and byte-compare — no silent corruption
+            kp_add "$entry_path" "$VAL" "$KEY" \
+                || die "failed to add $entry_path"
             local got
-            got="$(kp_show "$entry_path")" || die "failed to read back $entry_path"
-            [[ "$got" == "$VAL" ]] || die "verification mismatch for $KEY"
+            got="$(kp_show "$entry_path")" \
+                || die "failed to read back $entry_path"
+            [[ "$got" == "$VAL" ]] \
+                || die "verification mismatch for $KEY"
             note "✓ imported: $KEY -> kp://$entry_path"
         fi
 
@@ -129,20 +141,29 @@ kp-run: done. processed=$imported passed-through=$skipped
 kp-run: new file written: $out  (your original $ENV_FILE was NOT modified)
 
 Next steps:
-  1. Compare the new file against the original:
+  1. Compare the new file against the original to make sure you're happy:
        diff $ENV_FILE $out
-  2. If you're happy, swap them (keeps a backup):
+
+  2. Open EnvSecrets.kdbx in the KeePassXC GUI (using your key file) and
+     confirm the entries are present and look correct under '$project'.
+
+  3. If everything looks good, swap the files (keeps a plaintext backup):
        mv $ENV_FILE $ENV_FILE.orig && mv $out $ENV_FILE
-  3. Open the database in the KeePassXC GUI and confirm the entries
-     are present under the '$project' group.
-  4. Confirm your app gets served the real values from KeePassXC:
-       (artisan serve (and e.g. artisan tinker -> env('MY_API_SECRET')))
-  5. Once verified, securely delete the plaintext backup:
+
+  4. Test that your app is actually getting real values:
+       artisan serve
+     then in another terminal:
+       artisan tinker
+       >>> env('MUX_TOKEN_SECRET')   // should print the real secret, not kp://...
+
+  5. Once you're satisfied everything works, securely delete the backup:
        shred -u $ENV_FILE.orig
+
+  DO NOT just 'rm' the backup — use 'shred' so the plaintext is actually gone.
 EOF
 }
 
-# ================================ RUN MODE =====================================
+# ============================== RUN MODE ======================================
 do_run() {
     preflight
     [[ $# -gt 0 ]] || die "no command given (usage: kp-run -- <command>)"
@@ -152,8 +173,10 @@ do_run() {
         parse_line "$raw" || continue
         if [[ "$VAL" == "$REF_PREFIX"* ]]; then
             local secret
-            secret="$(kp_show "${VAL#$REF_PREFIX}")" || die "failed to resolve $KEY ($VAL)"
-            [[ -n "$secret" ]] || die "empty value resolved for $KEY ($VAL)"
+            secret="$(kp_show "${VAL#$REF_PREFIX}")" \
+                || die "failed to resolve $KEY ($VAL)"
+            [[ -n "$secret" ]] \
+                || die "empty value resolved for $KEY ($VAL)"
             INJECT+=( "$KEY=$secret" )
         else
             INJECT+=( "$KEY=$VAL" )
@@ -163,7 +186,7 @@ do_run() {
     exec env "${INJECT[@]}" "$@"
 }
 
-# ================================ DISPATCH =====================================
+# =============================== DISPATCH =====================================
 case "${1:-}" in
     import) shift; do_import "$@" ;;
     --)     shift; do_run "$@" ;;
