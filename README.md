@@ -46,7 +46,7 @@ chmod 600 "$HOME/Secure/EnvSecrets.keyx" "$HOME/Secure/EnvSecrets.kdbx"
 
 This creates both the database and the key file in one shot. Keep both files outside your project directories.
 
-**2. Add the `artisan` shell function** to your `~/.bashrc` (remove any existing `alias artisan=...` first):
+**2. Add shell functions** to your `~/.bashrc` as necessary to incorporate 'serve' or other such commands, to allow injection. For example, Laravel's `php artisan` command:
 
 ```bash
 unalias artisan 2>/dev/null
@@ -118,7 +118,7 @@ kp-run import
 # Run a command with secrets injected
 kp-run -- php artisan serve
 
-# Or just use the artisan function (handles it automatically)
+# Or just use the artisan function (handles it automatically with the .bashrc addition above)
 artisan serve
 artisan tinker
 ```
